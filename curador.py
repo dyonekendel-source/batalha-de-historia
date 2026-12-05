@@ -333,6 +333,103 @@ async def buscar_tendencias(topics) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 1c. Catálogo do site (o que JÁ existe publicado)
+# ---------------------------------------------------------------------------
+# O banco de questões do servidor (topics) nem sempre tem os mesmos nomes nem
+# as mesmas quantidades das páginas do site. Por isso o robô lê também o
+# catálogo público do site (js/data/catalogo-conteudo.json: quizzes com
+# número de questões, mapas mentais e resumos ativos) e:
+# - calcula as lacunas de questões com os números reais do site;
+# - avisa a IA do que já existe;
+# - descarta sugestões de algo que já está publicado (e lista no relatório).
+import unicodedata
+
+CATALOGO_URL = os.environ.get("CATALOGO_URL", "").strip() or "https://www.estudativa.com.br/js/data/catalogo-conteudo.json"
+_PALAVRAS_VAZIAS = {
+    "de", "da", "do", "das", "dos", "e", "a", "o", "as", "os", "em", "no", "na", "nos", "nas",
+    "para", "com", "um", "uma", "resumo", "ativo", "mapa", "mental", "quiz", "revisao", "ano",
+}
+
+def _palavras(texto) -> set:
+    t = unicodedata.normalize("NFKD", str(texto or "").lower())
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    return {w for w in re.findall(r"[a-z0-9]+", t) if w not in _PALAVRAS_VAZIAS and len(w) > 1}
+
+def _parecido(a, b) -> bool:
+    ta, tb = _palavras(a), _palavras(b)
+    if not ta or not tb:
+        return False
+    return len(ta & tb) / min(len(ta), len(tb)) >= 0.75
+
+async def carregar_catalogo() -> dict:
+    try:
+        async with httpx.AsyncClient(timeout=15, headers=NAVEGADOR, follow_redirects=True) as client:
+            r = await client.get(CATALOGO_URL)
+        if r.status_code == 200:
+            d = r.json()
+            if isinstance(d, dict):
+                return d
+        print("Robô Curador: catálogo do site respondeu", r.status_code)
+    except Exception as e:
+        print("Robô Curador: catálogo do site indisponível:", repr(e))
+    return {}
+
+def _lacunas_pelo_site(dados: dict) -> None:
+    quizzes = (dados.get("catalogo") or {}).get("quizzes") or []
+    if not quizzes:
+        return
+    por_tema: dict[str, int] = {}
+    for q in quizzes:
+        nome = q.get("tema")
+        n = int(q.get("questoes") or 0)
+        if nome and n > por_tema.get(nome, -1):
+            por_tema[nome] = n
+    sem = [{"tema": t, "disciplina": "historia", "questoes": n} for t, n in por_tema.items() if n < 10]
+    poucas = [{"tema": t, "disciplina": "historia", "questoes": n} for t, n in por_tema.items() if 10 <= n < 25]
+    dados["lacunas"]["sem_questoes_suficientes"] = sorted(sem, key=lambda x: x["questoes"])[:10]
+    dados["lacunas"]["poucas_questoes"] = sorted(poucas, key=lambda x: x["questoes"])[:10]
+    dados["lacunas"]["fonte"] = "site"
+
+def _resumo_catalogo(cat: dict) -> list:
+    if not cat:
+        return []
+    nomes: list[str] = []
+    for campo, chave in (("quizzes", "tema"), ("mapas_mentais", "titulo"), ("resumos_ativos", "titulo")):
+        for item in cat.get(campo) or []:
+            n = str(item.get(chave) or "")[:45]
+            if n and n not in nomes:
+                nomes.append(n)
+    return nomes[:160]
+
+def _ja_existe(s: dict, cat: dict) -> bool:
+    tipo = str(s.get("tipo") or "").strip().lower()
+    nomes = [s.get("tema"), s.get("titulo")]
+
+    def achou(lista, campo, minimo=None) -> bool:
+        for item in lista:
+            if minimo is not None and int(item.get("questoes") or 0) < minimo:
+                continue
+            if any(n and _parecido(n, item.get(campo)) for n in nomes):
+                return True
+        return False
+
+    if tipo == "quiz":
+        return achou(cat.get("quizzes") or [], "tema", 20)
+    if tipo == "mapa mental":
+        return achou(cat.get("mapas_mentais") or [], "titulo")
+    if tipo in ("resumo ativo", "revisão", "revisao"):
+        return achou(cat.get("resumos_ativos") or [], "titulo")
+    return False
+
+def _sem_repetidos(res: dict | None, cat: dict) -> dict | None:
+    if not res or not cat:
+        return res
+    novas, repetidas = [], []
+    for s in res.get("sugestoes") or []:
+        (repetidas if _ja_existe(s, cat) else novas).append(s)
+    return {**res, "sugestoes": novas, "ja_existiam": [str(s.get("titulo", ""))[:80] for s in repetidas]}
+
+# ---------------------------------------------------------------------------
 # 2. Sugestões (IA com plano B)
 # ---------------------------------------------------------------------------
 PROMPT_SISTEMA = (
@@ -355,6 +452,10 @@ PROMPT_SISTEMA = (
     "respondam a essas buscas.\n"
     "Inclua pelo menos 1 sugestão apoiada nas tendências do Google (marque origem \"google\"), "
     "se houver dados de tendências.\n\n"
+    "REGRA IMPORTANTE: o campo catalogo_existente lista temas e títulos que JÁ EXISTEM publicados no site "
+    "(quizzes, mapas mentais e resumos ativos). Nunca sugira criar algo que já aparece ali; prefira temas "
+    "que não aparecem, ou um tipo de conteúdo que ainda falta para o tema. Em lacunas, os números de "
+    "questões vêm do próprio site e são confiáveis.\n\n"
     "Responda SOMENTE com um JSON neste formato:\n"
     "{\n"
     '  "resumo": "2 ou 3 frases sobre a semana",\n'
@@ -387,6 +488,8 @@ def _dados_para_ia(dados: dict) -> dict:
         q["resposta_correta"] = q["resposta_correta"][:100]
     tend = d.get("tendencias") or {}
     tend.pop("erros", None)
+    d["catalogo_existente"] = _resumo_catalogo(dados.get("catalogo"))
+    d.pop("catalogo", None)
     for t in tend.get("buscas_google", []):
         t["buscas"] = t["buscas"][:6]
     return d
@@ -545,6 +648,9 @@ def texto_telegram(rel: dict) -> str:
         linhas.append(f"{i}. {_emoji(s.get('tipo'))} <b>{e(s.get('titulo', ''))}</b>{prio}{google}")
         if s.get("motivo"):
             linhas.append(f"   ↳ {e(s['motivo'])}")
+
+    if rel.get("ja_existiam"):
+        linhas += ["", "✅ <b>Já existem no site (não sugeridas):</b> " + ", ".join(e(x) for x in rel["ja_existiam"][:6])]
 
     if rel.get("ganchos_google") or rel.get("buscas_destaque"):
         linhas += ["", "🔎 <b>Em alta no Google</b>"]
@@ -757,8 +863,12 @@ async def gerar_relatorio(*, load_records, topics, groq_key, groq_model, painel_
         dados["tendencias"] = {"em_alta_brasil": [], "buscas_google": [], "erros": [f"Tendências: {e!r}"[:160]]}
     # A IA recebe os dados sem a lista completa de perguntas de alunos repetida
     # no relatório salvo — ela só volta agrupada por assunto (temas_ia).
-    sugestoes = await sugerir_com_ia(dados, groq_key, groq_model) or sugerir_por_regras(dados)
-    rel = {k: v for k, v in dados.items() if k != "perguntas_ia"}
+    dados["catalogo"] = await carregar_catalogo()
+    _lacunas_pelo_site(dados)
+    sugestoes = _sem_repetidos(await sugerir_com_ia(dados, groq_key, groq_model), dados["catalogo"])
+    if not sugestoes or not sugestoes.get("sugestoes"):
+        sugestoes = _sem_repetidos(sugerir_por_regras(dados), dados["catalogo"])
+    rel = {k: v for k, v in dados.items() if k not in ("perguntas_ia", "catalogo")}
     rel.update(sugestoes)
     rel["painel_url"] = painel_url
     return rel
